@@ -134,6 +134,23 @@ pub enum PlatformEvent {
         /// Координата Y курсора, физические пиксели (вниз).
         y: f64,
     },
+    /// Курсор мыши покинул окно.
+    ///
+    /// Сохранённая позиция курсора устарела: хост должен сбросить её — тогда
+    /// «тайл под курсором» перестаёт вычисляться и подсветка гаснет, пока
+    /// курсор снова не войдёт в окно (о возврате сообщит следующий
+    /// [`PlatformEvent::CursorMoved`]).
+    CursorLeft,
+    /// Окно получило или потеряло фокус ввода.
+    ///
+    /// При потере фокуса ОС перестаёт доставлять окну события клавиатуры:
+    /// «отпускания» зажатых к моменту потери клавиш могут не прийти вовсе, и
+    /// после возвращения фокуса они остались бы «зажатыми». Хост должен
+    /// сбрасывать состояние ввода при потере фокуса.
+    Focused {
+        /// `true` — окно снова активно, `false` — фокус потерян.
+        focused: bool,
+    },
     /// Кнопка мыши нажата или отпущена.
     MouseButton {
         /// Какая кнопка.
@@ -280,79 +297,88 @@ where
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => self.dispatch(event_loop, PlatformEvent::CloseRequested),
-            WindowEvent::Resized(size) => self.dispatch(
-                event_loop,
-                PlatformEvent::Resized {
-                    width: size.width,
-                    height: size.height,
-                },
-            ),
-            WindowEvent::RedrawRequested => {
-                self.dispatch(event_loop, PlatformEvent::RedrawRequested);
-                // Рендер идёт в непрерывном режиме: сразу после кадра просим
-                // следующий. Темп задаёт вертикальная синхронизация —
-                // `frame.present()` блокируется до готовности монитора.
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+        // Рендер идёт в непрерывном режиме: сразу после кадра просим
+        // следующий. Темп задаёт вертикальная синхронизация —
+        // `frame.present()` блокируется до готовности монитора.
+        let redrawn = matches!(event, WindowEvent::RedrawRequested);
+
+        if let Some(platform_event) = map_window_event(event) {
+            self.dispatch(event_loop, platform_event);
+        }
+
+        if redrawn {
+            if let Some(window) = &self.window {
+                window.request_redraw();
             }
-            WindowEvent::KeyboardInput { event: key, .. } => {
-                // Интересуют только физические коды: раскладка не важна, WASD
-                // остаётся WASD на любой клавиатуре. Неизвестные клавиши
-                // молча игнорируем.
-                let PhysicalKey::Code(code) = key.physical_key else {
-                    return;
-                };
-                let Some(platform_key) = map_key(code) else {
-                    return;
-                };
-                let state = match key.state {
-                    ElementState::Pressed => PlatformKeyState::Pressed,
-                    ElementState::Released => PlatformKeyState::Released,
-                };
-                self.dispatch(
-                    event_loop,
-                    PlatformEvent::Key {
-                        key: platform_key,
-                        state,
-                    },
-                );
-            }
-            WindowEvent::CursorMoved { position, .. } => self.dispatch(
-                event_loop,
-                PlatformEvent::CursorMoved {
-                    x: position.x,
-                    y: position.y,
-                },
-            ),
-            WindowEvent::MouseInput { button, state, .. } => {
-                let Some(platform_button) = map_mouse_button(button) else {
-                    return;
-                };
-                let state = match state {
-                    ElementState::Pressed => PlatformKeyState::Pressed,
-                    ElementState::Released => PlatformKeyState::Released,
-                };
-                self.dispatch(
-                    event_loop,
-                    PlatformEvent::MouseButton {
-                        button: platform_button,
-                        state,
-                    },
-                );
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                // Приводим оба вида смещения к «щелчкам»: строки — как есть,
-                // пиксели делим на 40 (условная высота строки прокрутки).
-                let lines_y = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(position) => (position.y / 40.0) as f32,
-                };
-                self.dispatch(event_loop, PlatformEvent::MouseWheel { lines_y });
-            }
-            other => debug!(?other, "Необработанное событие окна"),
+        }
+    }
+}
+
+/// Переводит событие окна в платформенное событие для хоста.
+///
+/// Функция чистая — только перевод одного перечня в другой, без побочных
+/// эффектов, — поэтому вся таблица перевода покрыта тестами. `None` — событие
+/// движку не интересно (записывается в журнал); «тихие» `return None` внутри
+/// веток — известные события, которые платформа просто не переводит
+/// (неизвестная клавиша, средняя кнопка мыши).
+fn map_window_event(event: WindowEvent) -> Option<PlatformEvent> {
+    match event {
+        WindowEvent::CloseRequested => Some(PlatformEvent::CloseRequested),
+        WindowEvent::Resized(size) => Some(PlatformEvent::Resized {
+            width: size.width,
+            height: size.height,
+        }),
+        WindowEvent::RedrawRequested => Some(PlatformEvent::RedrawRequested),
+        WindowEvent::KeyboardInput { event: key, .. } => {
+            // Интересуют только физические коды: раскладка не важна, WASD
+            // остаётся WASD на любой клавиатуре. Неизвестные клавиши
+            // молча игнорируем.
+            let PhysicalKey::Code(code) = key.physical_key else {
+                return None;
+            };
+            let platform_key = map_key(code)?;
+            let state = match key.state {
+                ElementState::Pressed => PlatformKeyState::Pressed,
+                ElementState::Released => PlatformKeyState::Released,
+            };
+            Some(PlatformEvent::Key {
+                key: platform_key,
+                state,
+            })
+        }
+        WindowEvent::CursorMoved { position, .. } => Some(PlatformEvent::CursorMoved {
+            x: position.x,
+            y: position.y,
+        }),
+        // Курсор ушёл из окна: сохранённая позиция устарела, подсветку
+        // «тайла под курсором» пора погасить.
+        WindowEvent::CursorLeft { .. } => Some(PlatformEvent::CursorLeft),
+        // Фокус ввода: при потере хост сбрасывает зажатые клавиши — ОС
+        // не доставит их «отпускания» окну без фокуса.
+        WindowEvent::Focused(focused) => Some(PlatformEvent::Focused { focused }),
+        WindowEvent::MouseInput { button, state, .. } => {
+            let platform_button = map_mouse_button(button)?;
+            let state = match state {
+                ElementState::Pressed => PlatformKeyState::Pressed,
+                ElementState::Released => PlatformKeyState::Released,
+            };
+            Some(PlatformEvent::MouseButton {
+                button: platform_button,
+                state,
+            })
+        }
+        WindowEvent::MouseWheel { delta, .. } => {
+            // Приводим оба вида смещения к «щелчкам»: строки — как есть,
+            // пиксели делим на 40 (условная высота строки прокрутки).
+            let lines_y = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(position) => (position.y / 40.0) as f32,
+            };
+            Some(PlatformEvent::MouseWheel { lines_y })
+        }
+        other => {
+            debug!(?other, "Необработанное событие окна");
+            None
         }
     }
 }
@@ -360,6 +386,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::dpi::PhysicalPosition;
+    use winit::dpi::PhysicalSize;
+    use winit::event::{DeviceId, TouchPhase};
 
     #[test]
     fn default_window_config_is_sane() {
@@ -408,5 +437,127 @@ mod tests {
         );
         assert_eq!(map_mouse_button(MouseButton::Middle), None);
         assert_eq!(map_mouse_button(MouseButton::Other(9)), None);
+    }
+
+    /// Закрытие и изменение размера окна доходят до хоста без изменений.
+    #[test]
+    fn map_window_event_forwards_close_and_resize() {
+        assert!(matches!(
+            map_window_event(WindowEvent::CloseRequested),
+            Some(PlatformEvent::CloseRequested)
+        ));
+
+        let resized = WindowEvent::Resized(PhysicalSize::new(1280, 720));
+        assert!(matches!(
+            map_window_event(resized),
+            Some(PlatformEvent::Resized {
+                width: 1280,
+                height: 720
+            })
+        ));
+    }
+
+    /// Движение курсора приходит с координатами, уход курсора из окна —
+    /// отдельным событием без данных.
+    #[test]
+    fn map_window_event_forwards_cursor_events() {
+        let moved = WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(120.5, 64.25),
+        };
+        assert!(matches!(
+            map_window_event(moved),
+            Some(PlatformEvent::CursorMoved { x: 120.5, y: 64.25 })
+        ));
+
+        let left = WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        };
+        assert!(matches!(
+            map_window_event(left),
+            Some(PlatformEvent::CursorLeft)
+        ));
+    }
+
+    /// Изменение фокуса: потеря и получение передаются флагом `focused`.
+    #[test]
+    fn map_window_event_forwards_focus_changes() {
+        assert!(matches!(
+            map_window_event(WindowEvent::Focused(false)),
+            Some(PlatformEvent::Focused { focused: false })
+        ));
+        assert!(matches!(
+            map_window_event(WindowEvent::Focused(true)),
+            Some(PlatformEvent::Focused { focused: true })
+        ));
+    }
+
+    /// Запрос перерисовки переводится как обычное событие; просьбу о
+    /// следующем кадре платформа делает сама после dispatch (см.
+    /// `window_event`).
+    #[test]
+    fn map_window_event_forwards_redraw() {
+        assert!(matches!(
+            map_window_event(WindowEvent::RedrawRequested),
+            Some(PlatformEvent::RedrawRequested)
+        ));
+    }
+
+    /// События, не интересные движку (например, перекрытие окна другим),
+    /// не переводятся: хост их не видит.
+    #[test]
+    fn map_window_event_ignores_uninteresting_events() {
+        assert!(map_window_event(WindowEvent::Occluded(true)).is_none());
+        assert!(map_window_event(WindowEvent::Occluded(false)).is_none());
+    }
+
+    /// Нажатие кнопки мыши доходит до хоста с платформенным перечислением;
+    /// неизвестная кнопка отфильтровывается ещё на платформе.
+    #[test]
+    fn map_window_event_translates_mouse_input() {
+        let pressed = WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            button: MouseButton::Left,
+            state: ElementState::Pressed,
+        };
+        assert!(matches!(
+            map_window_event(pressed),
+            Some(PlatformEvent::MouseButton {
+                button: PlatformMouseButton::Left,
+                state: PlatformKeyState::Pressed
+            })
+        ));
+
+        let middle = WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            button: MouseButton::Middle,
+            state: ElementState::Pressed,
+        };
+        assert!(map_window_event(middle).is_none());
+    }
+
+    /// Прокрутка в «щелчках»: строки передаются как есть, пиксели делятся
+    /// на условную высоту строки (40).
+    #[test]
+    fn map_window_event_translates_mouse_wheel() {
+        let lines = WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, 3.0),
+            phase: TouchPhase::Started,
+        };
+        assert!(matches!(
+            map_window_event(lines),
+            Some(PlatformEvent::MouseWheel { lines_y: 3.0 })
+        ));
+
+        let pixels = WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 80.0)),
+            phase: TouchPhase::Started,
+        };
+        assert!(matches!(
+            map_window_event(pixels),
+            Some(PlatformEvent::MouseWheel { lines_y: 2.0 })
+        ));
     }
 }
