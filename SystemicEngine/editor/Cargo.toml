@@ -8,4 +8,5 @@ description = "Графический редактор Systemic RPG Engine."
 [dependencies]
 engine_core.workspace = true
 platform.workspace = true
+renderer.workspace = true
 tracing.workspace = true

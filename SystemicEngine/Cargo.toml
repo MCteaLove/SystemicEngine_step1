@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/engine_core",
     "crates/platform",
+    "crates/renderer",
     "editor",
 ]
 
@@ -17,9 +18,14 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 engine_core = { path = "crates/engine_core" }
 platform = { path = "crates/platform" }
+renderer = { path = "crates/renderer" }
 
 # Внешние библиотеки (версии проверены на crates.io).
 tracing = "0.1"
 thiserror = "2"
 winit = "0.30"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "31"
+glam = { version = "0.34", features = ["bytemuck"] }
+bytemuck = "1"
+pollster = "0.4"

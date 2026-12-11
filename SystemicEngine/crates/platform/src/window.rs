@@ -1,10 +1,13 @@
 //! Окно и цикл событий.
 
+use std::sync::Arc;
+
 use tracing::{debug, info};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::error::PlatformError;
@@ -30,10 +33,51 @@ impl Default for WindowConfig {
     }
 }
 
+/// Клавиши, интересные движку.
+///
+/// Платформенный слой переводит системные коды клавиш в свой маленький
+/// перечень: остальным крейтам не нужно знать про `winit`, а платформа в любой
+/// момент может сменить библиотеку окон, не трогая никого снаружи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlatformKey {
+    /// `W` — «вверх по экрану».
+    W,
+    /// `A` — «влево по экрану».
+    A,
+    /// `S` — «вниз по экрану».
+    S,
+    /// `D` — «вправо по экрану».
+    D,
+    /// Стрелка вверх.
+    ArrowUp,
+    /// Стрелка вниз.
+    ArrowDown,
+    /// Стрелка влево.
+    ArrowLeft,
+    /// Стрелка вправо.
+    ArrowRight,
+}
+
+/// Состояние клавиши: нажата или отпущена.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlatformKeyState {
+    /// Клавиша нажата.
+    Pressed,
+    /// Клавиша отпущена.
+    Released,
+}
+
 /// Событие, о котором платформа сообщает хосту.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum PlatformEvent {
+    /// Окно создано и готово к работе. Приходит один раз, самым первым.
+    ///
+    /// `Arc<Window>` нужен рендереру: поверхность отрисовки `wgpu`
+    /// создаётся именно из окна, и это единственная точка, где рендеру
+    /// требуется доступ к окну. Использование `Arc` позволяет создавать
+    /// копии дескриптора окна безопасно.
+    WindowCreated(Arc<Window>),
     /// Окно просит нарисовать кадр.
     RedrawRequested,
     /// Пользователь закрыл окно (крестик, Alt+F4).
@@ -48,6 +92,21 @@ pub enum PlatformEvent {
         width: u32,
         /// Новая высота в физических пикселях.
         height: u32,
+    },
+    /// Клавиша из [`PlatformKey`] нажата или отпущена.
+    Key {
+        /// Какая клавиша.
+        key: PlatformKey,
+        /// Состояние.
+        state: PlatformKeyState,
+    },
+    /// Прокрутка колесом мыши.
+    ///
+    /// `lines_y` — насколько «щелчков» прокрутили: положительное значение —
+    /// вверх (обычно значит «приблизить»), отрицательное — вниз.
+    MouseWheel {
+        /// Смещение по вертикали в щелчках.
+        lines_y: f32,
     },
 }
 
@@ -72,9 +131,10 @@ where
 {
     let event_loop = EventLoop::new()?;
 
-    // `Wait`: цикл спит, пока не придёт событие. Пока мы ничего не рисуем,
-    // постоянная прокрутка цикла только грела бы процессор. Непрерывные кадры
-    // появятся вместе с рендером, где презентация кадра даст естественный темп.
+    // `Wait`: цикл спит, пока не придёт событие. Непрерывный темп кадров
+    // задаёт не сам цикл, а отрисовка: после каждого кадра мы просим
+    // следующий (`request_redraw`), а вертикальная синхронизация поверхности
+    // (`PresentMode::Fifo`) подстраивает их под частоту монитора.
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut app = App {
@@ -96,7 +156,7 @@ where
 struct App<H> {
     config: WindowConfig,
     handler: H,
-    window: Option<Window>,
+    window: Option<Arc<Window>>,
     error: Option<PlatformError>,
 }
 
@@ -109,6 +169,21 @@ where
         if (self.handler)(event) == LoopControl::Exit {
             event_loop.exit();
         }
+    }
+}
+
+/// Переводит системный код клавиши в платформенный перечисление.
+fn map_key(code: KeyCode) -> Option<PlatformKey> {
+    match code {
+        KeyCode::KeyW => Some(PlatformKey::W),
+        KeyCode::KeyA => Some(PlatformKey::A),
+        KeyCode::KeyS => Some(PlatformKey::S),
+        KeyCode::KeyD => Some(PlatformKey::D),
+        KeyCode::ArrowUp => Some(PlatformKey::ArrowUp),
+        KeyCode::ArrowDown => Some(PlatformKey::ArrowDown),
+        KeyCode::ArrowLeft => Some(PlatformKey::ArrowLeft),
+        KeyCode::ArrowRight => Some(PlatformKey::ArrowRight),
+        _ => None,
     }
 }
 
@@ -131,8 +206,13 @@ where
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 info!(title = %self.config.title, "Окно создано");
-                // Просим первый кадр: иначе при `Wait` мы могли бы не дождаться события.
+                let window = Arc::new(window);
+
+                // Сначала сообщаем хосту: он успеет создать рендерер и
+                // поверхность отрисовки, и только затем просим первый кадр.
+                self.dispatch(event_loop, PlatformEvent::WindowCreated(window.clone()));
                 window.request_redraw();
+
                 self.window = Some(window);
             }
             Err(error) => {
@@ -153,7 +233,44 @@ where
                 },
             ),
             WindowEvent::RedrawRequested => {
-                self.dispatch(event_loop, PlatformEvent::RedrawRequested)
+                self.dispatch(event_loop, PlatformEvent::RedrawRequested);
+                // Рендер идёт в непрерывном режиме: сразу после кадра просим
+                // следующий. Темп задаёт вертикальная синхронизация —
+                // `frame.present()` блокируется до готовности монитора.
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                // Интересуют только физические коды: раскладка не важна, WASD
+                // остаётся WASD на любой клавиатуре. Неизвестные клавиши
+                // молча игнорируем.
+                let PhysicalKey::Code(code) = key.physical_key else {
+                    return;
+                };
+                let Some(platform_key) = map_key(code) else {
+                    return;
+                };
+                let state = match key.state {
+                    ElementState::Pressed => PlatformKeyState::Pressed,
+                    ElementState::Released => PlatformKeyState::Released,
+                };
+                self.dispatch(
+                    event_loop,
+                    PlatformEvent::Key {
+                        key: platform_key,
+                        state,
+                    },
+                );
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // Приводим оба вида смещения к «щелчкам»: строки — как есть,
+                // пиксели делим на 40 (условная высота строки прокрутки).
+                let lines_y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(position) => (position.y / 40.0) as f32,
+                };
+                self.dispatch(event_loop, PlatformEvent::MouseWheel { lines_y });
             }
             other => debug!(?other, "Необработанное событие окна"),
         }
@@ -169,5 +286,21 @@ mod tests {
         let config = WindowConfig::default();
         assert!(!config.title.is_empty());
         assert!(config.width > 0 && config.height > 0);
+    }
+
+    #[test]
+    fn map_key_translates_movement_keys() {
+        assert_eq!(map_key(KeyCode::KeyW), Some(PlatformKey::W));
+        assert_eq!(map_key(KeyCode::KeyA), Some(PlatformKey::A));
+        assert_eq!(map_key(KeyCode::KeyS), Some(PlatformKey::S));
+        assert_eq!(map_key(KeyCode::KeyD), Some(PlatformKey::D));
+        assert_eq!(map_key(KeyCode::ArrowUp), Some(PlatformKey::ArrowUp));
+        assert_eq!(map_key(KeyCode::ArrowLeft), Some(PlatformKey::ArrowLeft));
+    }
+
+    #[test]
+    fn map_key_ignores_unknown_keys() {
+        assert_eq!(map_key(KeyCode::Escape), None);
+        assert_eq!(map_key(KeyCode::KeyZ), None);
     }
 }
