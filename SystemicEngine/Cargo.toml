@@ -27,5 +27,7 @@ winit = "0.30"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "31"
 glam = { version = "0.34", features = ["bytemuck"] }
-bytemuck = "1"
+# Фича `derive` делает доступными макросы #[derive(Pod, Zeroable)] —
+# они используются в рендерере для вершин, инстансов и данных кадра.
+bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
