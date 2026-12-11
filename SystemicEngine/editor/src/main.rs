@@ -9,24 +9,33 @@
 //! окно: RedrawRequested
 //!   -> engine.tick()          симуляция одного кадра (даёт delta)
 //!   -> pan по зажатым клавишам  ввод -> камера рендерера
-//!   -> сборка кадра           мир + объекты -> список инстансов
+//!   -> сборка кадра           мир + объекты + подсветка -> инстансы
 //!   -> renderer.render()      отрисовка кадра в окно
 //!   -> следующий кадр запрашивает сама платформа
 //! ```
 //!
-//! Сцена редактора — демонстрация Фазы 3 («World Foundation»): редактор
-//! строит настоящий мир из крейта `world` — 2 × 2 чанка по 32 × 32 тайла —
-//! и каждый кадр превращает его в список инстансов. Один тайл — один
-//! сплющенный куб; чанки на картинке не видны (это единицы хранения,
-//! а не визуальные клетки), зато узоры территории непрерывны через их
-//! границы. Жёлтый куб вращается от времени симуляции (`FrameInfo::delta`) —
-//! проверка связи «симуляция -> рендер».
+//! Сцена редактора — мир из крейта `world`: 2 × 2 чанка по 32 × 32 тайла.
+//! Каждый кадр мир превращается в список инстансов (тайлы — кеш, объекты
+//! и подсветка — каждый кадр); жёлтый куб вращается от времени симуляции.
+//!
+//! Редактирование мира — первый настоящий инструмент редактора:
+//!
+//! ```text
+//! курсор (пиксели) -> точка земли (picking) -> тайл сетки
+//! цифры 1–5: выбор кисти (трава/камень/песок/вода/пустота)
+//! ЛКМ: покрасить тайл кистью;  ПКМ: стереть тайл
+//! ```
+//!
+//! Тайл под курсором подсвечивается рамкой цвета кисти — минимальный
+//! интерфейс без панелей и текста.
 
 use std::collections::HashSet;
 
 use engine_core::{Engine, EngineConfig};
 use glam::Vec3;
-use platform::{LoopControl, PlatformEvent, PlatformKey, PlatformKeyState, WindowConfig};
+use platform::{
+    LoopControl, PlatformEvent, PlatformKey, PlatformKeyState, PlatformMouseButton, WindowConfig,
+};
 use renderer::{Instance, Renderer};
 use tracing::{debug, error, info};
 use world::{TileKind, TilePos, World};
@@ -48,15 +57,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(version = engine_core::engine_version(), "Редактор создан");
     engine.start()?;
 
-    // Мир редактора: строится один раз до запуска окна. На этом шаге он
-    // только читается; когда появится редактирование тайлов, кеш инстансов
-    // будет пересобираться по признаку «изменён чанк».
-    let world = build_world();
+    // Мир редактора: строится один раз до запуска окна и с этого шага
+    // *редактируется* мышью — мир больше не «только для чтения».
+    let mut world = build_world();
     info!(chunks = world.loaded_chunk_count(), "Мир создан");
 
-    // Статические тайлы мира -> инстансы. Собираются один раз: мир не меняется,
-    // и пересчитывать 4096 матриц каждый кадр — работа без потребителя.
-    let tile_instances = build_tile_instances(&world);
+    // Тайлы мира -> инстансы. Кеш: мир меняется только по клику мыши,
+    // поэтому между кликами список пересчитывать не нужно; при изменении
+    // тайла кеш пересобирается целиком (доли миллисекунды). Когда появятся
+    // сотни чанков, пересборка станет по-чанковой — по признаку «изменён».
+    let mut tile_instances = build_tile_instances(&world);
     info!(
         instances = tile_instances.len(),
         "Тайлы мира собраны в инстансы"
@@ -73,10 +83,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Накопленное время симуляции (секунды). Двигает анимацию сцены;
     // источник — delta кадра движка, поэтому анимация не зависит от FPS.
     let mut elapsed_seconds: f32 = 0.0;
+    // Позиция курсора в физических пикселях окна. None — мышь ещё не
+    // двигалась над окном; пересчёт «тайл под курсором» выполняется каждый
+    // кадр, потому что камера может двигаться под неподвижной мышью.
+    let mut cursor_px: Option<(f64, f64)> = None;
+    // Текущая кисть редактирования: покрытие, которое кладёт ЛКМ.
+    let mut brush = TileKind::Stone;
     // Список инстансов кадра: ёмкость выделяется один раз, каждый кадр
     // только очищается и заполняется — без нового выделения памяти.
     let mut frame_instances: Vec<Instance> =
-        Vec::with_capacity(tile_instances.len() + DEMO_CUBES.len());
+        Vec::with_capacity(tile_instances.len() + DEMO_CUBES.len() + 1);
 
     platform::run_window(&window_config, |event| match event {
         PlatformEvent::WindowCreated(window) => match Renderer::new(&window) {
@@ -114,10 +130,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             elapsed_seconds += frame.delta.as_secs_f32();
 
             // Состояние мира -> список инстансов кадра: статические тайлы
-            // (кеш) плюс подвижные объекты (пересобираются каждый кадр).
+            // (кеш) плюс подвижные объекты (каждый кадр).
             frame_instances.clear();
             frame_instances.extend_from_slice(&tile_instances);
             append_demo_objects(&world, elapsed_seconds, &mut frame_instances);
+
+            // Подсветка тайла под курсором. Только над загруженными чанками:
+            // мир за их пределами для редактора не существует.
+            if let Some(tile) = tile_under_cursor(current, cursor_px) {
+                if world.get_tile(tile).is_some() {
+                    append_tile_highlight(&world, tile, brush, &mut frame_instances);
+                }
+            }
 
             if let Err(err) = current.render(&frame_instances) {
                 error!(%err, "Ошибка отрисовки, завершаем работу");
@@ -140,9 +164,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         PlatformEvent::Key { key, state } => {
             match state {
-                PlatformKeyState::Pressed => pressed_keys.insert(key),
-                PlatformKeyState::Released => pressed_keys.remove(&key),
-            };
+                PlatformKeyState::Pressed => {
+                    pressed_keys.insert(key);
+                }
+                PlatformKeyState::Released => {
+                    pressed_keys.remove(&key);
+                }
+            }
+            // Цифры 1–5 выбирают кисть (покрытие тайла для ЛКМ). Смысл имеет
+            // только нажатие: отпускание цифры кисть не меняет.
+            if state == PlatformKeyState::Pressed {
+                let selected = match key {
+                    PlatformKey::Digit1 => Some(TileKind::Grass),
+                    PlatformKey::Digit2 => Some(TileKind::Stone),
+                    PlatformKey::Digit3 => Some(TileKind::Sand),
+                    PlatformKey::Digit4 => Some(TileKind::Water),
+                    PlatformKey::Digit5 => Some(TileKind::Empty),
+                    _ => None,
+                };
+                if let Some(kind) = selected {
+                    brush = kind;
+                    info!(кисть = ?kind, "Выбрана кисть");
+                }
+            }
+            LoopControl::Continue
+        }
+        PlatformEvent::CursorMoved { x, y } => {
+            // Просто запоминаем позицию: «тайл под курсором» вычисляется в
+            // кадре, а не здесь — так подсветка следует и за движением камеры.
+            cursor_px = Some((x, y));
+            LoopControl::Continue
+        }
+        PlatformEvent::MouseButton { button, state } => {
+            // Рисуем только по нажатию: отпускание кнопки — не действие.
+            if state == PlatformKeyState::Pressed {
+                if let Some(current) = renderer.as_ref() {
+                    if let Some(tile) = tile_under_cursor(current, cursor_px) {
+                        // ЛКМ — кисть, ПКМ — «ластик». Тайл вне загруженных
+                        // чанков мир обработает сам: set_tile создаёт чанк
+                        // (раздел «запись создаёт чанк» крейта world).
+                        let kind = match button {
+                            PlatformMouseButton::Left => brush,
+                            PlatformMouseButton::Right => TileKind::Empty,
+                        };
+                        world.set_tile(tile, kind);
+                        info!(кисть = ?kind, тайл = ?tile, "Тайл изменён");
+
+                        // Кеш тайлов устарел — пересобираем целиком: ~4 тысячи
+                        // инстансов, только по клику, доли миллисекунды.
+                        tile_instances = build_tile_instances(&world);
+                    }
+                }
+            }
             LoopControl::Continue
         }
         PlatformEvent::MouseWheel { lines_y } => {
@@ -252,6 +325,16 @@ const TILE_HEIGHT_STONE: f32 = 0.12;
 const TILE_HEIGHT_SAND: f32 = 0.08;
 const TILE_HEIGHT_WATER: f32 = 0.05;
 
+/// Высота picking'а: плоскость, которой «касается» луч из курсора.
+///
+/// Конвенция — верх стандартной земли (травы): при наклонном взгляде луч
+/// пересекает разные плоскости в разных точках (тест `ground_height_shifts_
+/// the_hit_point` показывает сдвиг), поэтому высота picking'а — часть
+/// конвенции, а не деталь. Толщины других покрытий отличаются на доли
+/// клетки — погрешность мала; честный picking по мешам тайлов появится
+/// вместе с настоящими мешами.
+const GROUND_PICK_HEIGHT: f32 = TILE_HEIGHT_GRASS / 2.0;
+
 /// Толщина тайла по его типу покрытия.
 fn tile_height(kind: TileKind) -> f32 {
     match kind {
@@ -320,6 +403,68 @@ fn build_tile_instances(world: &World) -> Vec<Instance> {
     instances
 }
 
+/// Тайл под курсором: пиксели -> точка земли -> координаты тайла сетки.
+///
+/// Пиксели приходят из события `CursorMoved` платформы; пересчёт в точку
+/// земли делает рендерер (`Renderer::screen_to_ground`), в тайл —
+/// `TilePos::from_world` из крейта `world`. `None` — курсор ещё не
+/// двигался над окном, окно свёрнуто или луч не пересёк плоскость земли.
+fn tile_under_cursor(renderer: &Renderer, cursor: Option<(f64, f64)>) -> Option<TilePos> {
+    let (x_px, y_px) = cursor?;
+    let (x, z) = renderer.screen_to_ground(x_px, y_px, GROUND_PICK_HEIGHT)?;
+    Some(TilePos::from_world(x, z))
+}
+
+/// Подсветка тайла под курсором: параметры плиты-рамки.
+///
+/// Плита чуть больше тайла (104%) и поднята на несколько миллиметров над
+/// поверхностью: читается как рамка вокруг клетки. Прозрачность не
+/// используется (blending ещё не появился) — плита рисуется выше
+/// поверхности, и буфер глубины сам показывает её поверх земли и под
+/// кубами объектов.
+const HIGHLIGHT_THICKNESS: f32 = 0.02;
+const HIGHLIGHT_LIFT: f32 = 0.005;
+const HIGHLIGHT_SIZE: f32 = 1.04;
+
+/// Цвет кисти — он же цвет подсветки: рамка показывает, что окажется на
+/// тайле по ЛКМ, без панелей и текста. Цвета — светлые версии покрытий.
+fn brush_color(kind: TileKind) -> [f32; 3] {
+    match kind {
+        TileKind::Grass => [0.55, 0.80, 0.45],
+        TileKind::Stone => [0.78, 0.78, 0.82],
+        TileKind::Sand => [0.92, 0.85, 0.60],
+        TileKind::Water => [0.45, 0.65, 0.90],
+        // «Ластик»: тёмная рамка — тайл станет пустотой.
+        TileKind::Empty => [0.30, 0.30, 0.36],
+    }
+}
+
+/// Добавляет к кадру подсветку тайла под курсором.
+///
+/// Опора подсветки — верхняя поверхность тайла под курсором (у воды ниже,
+/// у камня выше), поэтому рамка «лежит» на любом покрытии.
+fn append_tile_highlight(
+    world: &World,
+    tile: TilePos,
+    brush: TileKind,
+    instances: &mut Vec<Instance>,
+) {
+    let surface = world
+        .get_tile(tile)
+        .map(tile_surface_height)
+        .unwrap_or(GROUND_PICK_HEIGHT);
+    let (x, z) = tile.world_center();
+    // Центр плиты: низ на поверхности плюс подъём, чтобы рамка не «слипалась»
+    // с землёй (без зазора буфер глубины давал бы мерцание на стыке).
+    let y = surface + HIGHLIGHT_LIFT + HIGHLIGHT_THICKNESS / 2.0;
+    instances.push(Instance::new(
+        Vec3::new(x, y, z),
+        0.0,
+        Vec3::new(HIGHLIGHT_SIZE, HIGHLIGHT_THICKNESS, HIGHLIGHT_SIZE),
+        brush_color(brush),
+    ));
+}
+
 /// Демонстрационные объекты на мире: тайл, сторона куба, вращается ли, цвет.
 const DEMO_CUBES: &[(i32, i32, f32, bool, [f32; 3])] = &[
     (26, 24, 1.0, false, [0.85, 0.28, 0.24]), // красный
@@ -333,10 +478,10 @@ const SPIN_SPEED: f32 = 1.2;
 /// Добавляет к кадру демонстрационные объекты мира.
 ///
 /// Объекты стоят **на земле**: высота опоры вычисляется из типа тайла под
-/// ними (`World::get_tile`) — первый пример того, как разные системы читают
-/// один и тот же мир, а не хранят свои копии координат. Если чанк под
-/// объектом не загружен, куб рисуется от нулевой высоты — заметный сигнал
-/// в отладке, а не паника.
+/// ними (`World::get_tile`) — пример того, как разные системы читают один
+/// и тот же мир, а не хранят свои копии координат. Если чанк под объектом
+/// не загружен, куб рисуется от нулевой высоты — заметный сигнал в
+/// отладке, а не паника.
 fn append_demo_objects(world: &World, elapsed_seconds: f32, instances: &mut Vec<Instance>) {
     for &(tile_x, tile_z, side, spins, color) in DEMO_CUBES {
         let tile = TilePos::new(tile_x, tile_z);

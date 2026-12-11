@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::{debug, info};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -56,6 +56,28 @@ pub enum PlatformKey {
     ArrowLeft,
     /// Стрелка вправо.
     ArrowRight,
+    /// Цифра `1` — выбор кисти редактирования (трава).
+    Digit1,
+    /// Цифра `2` — камень.
+    Digit2,
+    /// Цифра `3` — песок.
+    Digit3,
+    /// Цифра `4` — вода.
+    Digit4,
+    /// Цифра `5` — пустота («ластик»).
+    Digit5,
+}
+
+/// Кнопки мыши, интересные движку.
+///
+/// Аналог [`PlatformKey`]: маленький платформенный перечень вместо системных
+/// кодов, чтобы остальным крейтам не нужно было знать про `winit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlatformMouseButton {
+    /// Левая кнопка — основное действие (рисовать тайл кистью).
+    Left,
+    /// Правая кнопка — вспомогательное действие (стереть тайл).
+    Right,
 }
 
 /// Состояние клавиши: нажата или отпущена.
@@ -98,6 +120,26 @@ pub enum PlatformEvent {
         /// Какая клавиша.
         key: PlatformKey,
         /// Состояние.
+        state: PlatformKeyState,
+    },
+    /// Курсор мыши переместился внутри окна.
+    ///
+    /// Координаты — физические пиксели от левого верхнего угла внутренней
+    /// области окна, то есть те же единицы, в которых приходит
+    /// [`PlatformEvent::Resized`] и измеряется поверхность отрисовки:
+    /// пересчёт «курсор -> точка мира» не требует поправок на масштаб.
+    CursorMoved {
+        /// Координата X курсора, физические пиксели.
+        x: f64,
+        /// Координата Y курсора, физические пиксели (вниз).
+        y: f64,
+    },
+    /// Кнопка мыши нажата или отпущена.
+    MouseButton {
+        /// Какая кнопка.
+        button: PlatformMouseButton,
+        /// Состояние (нажата/отпущена; используется [`PlatformKeyState`],
+        /// семантика та же).
         state: PlatformKeyState,
     },
     /// Прокрутка колесом мыши.
@@ -183,6 +225,21 @@ fn map_key(code: KeyCode) -> Option<PlatformKey> {
         KeyCode::ArrowDown => Some(PlatformKey::ArrowDown),
         KeyCode::ArrowLeft => Some(PlatformKey::ArrowLeft),
         KeyCode::ArrowRight => Some(PlatformKey::ArrowRight),
+        KeyCode::Digit1 => Some(PlatformKey::Digit1),
+        KeyCode::Digit2 => Some(PlatformKey::Digit2),
+        KeyCode::Digit3 => Some(PlatformKey::Digit3),
+        KeyCode::Digit4 => Some(PlatformKey::Digit4),
+        KeyCode::Digit5 => Some(PlatformKey::Digit5),
+        _ => None,
+    }
+}
+
+/// Переводит кнопку мыши в платформенный перечисление.
+fn map_mouse_button(button: MouseButton) -> Option<PlatformMouseButton> {
+    match button {
+        MouseButton::Left => Some(PlatformMouseButton::Left),
+        MouseButton::Right => Some(PlatformMouseButton::Right),
+        // Средняя кнопка и боковые пока не нужны движку.
         _ => None,
     }
 }
@@ -263,6 +320,29 @@ where
                     },
                 );
             }
+            WindowEvent::CursorMoved { position, .. } => self.dispatch(
+                event_loop,
+                PlatformEvent::CursorMoved {
+                    x: position.x,
+                    y: position.y,
+                },
+            ),
+            WindowEvent::MouseInput { button, state, .. } => {
+                let Some(platform_button) = map_mouse_button(button) else {
+                    return;
+                };
+                let state = match state {
+                    ElementState::Pressed => PlatformKeyState::Pressed,
+                    ElementState::Released => PlatformKeyState::Released,
+                };
+                self.dispatch(
+                    event_loop,
+                    PlatformEvent::MouseButton {
+                        button: platform_button,
+                        state,
+                    },
+                );
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 // Приводим оба вида смещения к «щелчкам»: строки — как есть,
                 // пиксели делим на 40 (условная высота строки прокрутки).
@@ -302,5 +382,31 @@ mod tests {
     fn map_key_ignores_unknown_keys() {
         assert_eq!(map_key(KeyCode::Escape), None);
         assert_eq!(map_key(KeyCode::KeyZ), None);
+    }
+
+    /// Цифры 1–5 — кисти редактирования: обязаны распознаваться, они часть
+    /// интерфейса редактора.
+    #[test]
+    fn map_key_translates_digit_keys() {
+        assert_eq!(map_key(KeyCode::Digit1), Some(PlatformKey::Digit1));
+        assert_eq!(map_key(KeyCode::Digit2), Some(PlatformKey::Digit2));
+        assert_eq!(map_key(KeyCode::Digit3), Some(PlatformKey::Digit3));
+        assert_eq!(map_key(KeyCode::Digit4), Some(PlatformKey::Digit4));
+        assert_eq!(map_key(KeyCode::Digit5), Some(PlatformKey::Digit5));
+    }
+
+    /// Кнопки мыши: левая и правая распознаются, остальные игнорируются.
+    #[test]
+    fn map_mouse_button_translates_left_and_right() {
+        assert_eq!(
+            map_mouse_button(MouseButton::Left),
+            Some(PlatformMouseButton::Left)
+        );
+        assert_eq!(
+            map_mouse_button(MouseButton::Right),
+            Some(PlatformMouseButton::Right)
+        );
+        assert_eq!(map_mouse_button(MouseButton::Middle), None);
+        assert_eq!(map_mouse_button(MouseButton::Other(9)), None);
     }
 }

@@ -61,6 +61,26 @@ const DEFAULT_PITCH_DEG: f32 = 35.264;
 /// видны две стены любого здания и две стороны любого предмета.
 const DEFAULT_YAW_DEG: f32 = 45.0;
 
+/// Переводит позицию курсора (физические пиксели окна) в координаты
+/// клип-пространства NDC.
+///
+/// Пиксели отсчитываются от левого верхнего угла (ось Y вниз), NDC — от
+/// центра экрана (ось Y вверх), поэтому по Y координата инвертируется:
+/// курсор в верхнем левом углу — это NDC (-1, +1), в правом нижнем — (1, -1).
+///
+/// Функция чистая и отдельно протестирована: [Camera::ground_point] ожидает
+/// точку в NDC, а `Renderer::screen_to_ground` вызывает её с размерами
+/// поверхности.
+pub fn pixel_to_ndc(x_px: f64, y_px: f64, width: u32, height: u32) -> (f32, f32) {
+    debug_assert!(
+        width > 0 && height > 0,
+        "размеры окна обязаны быть ненулевыми"
+    );
+    let ndc_x = (x_px as f32 / width as f32) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (y_px as f32 / height as f32) * 2.0;
+    (ndc_x, ndc_y)
+}
+
 /// Ортографическая камера, смотрящая на мир под изометрическим углом.
 ///
 /// Игровая плоскость движка — XZ (Y — высота, раздел 2.2), поэтому камера
@@ -153,6 +173,53 @@ impl Camera {
             FAR_PLANE,
         );
         projection * view
+    }
+
+    /// Мировая точка на плоскости земли под точкой экрана — основа picking'а.
+    ///
+    /// Принимает точку экрана в NDC ([`pixel_to_ndc`] переводит пиксели) и
+    /// высоту плоскости земли `ground_y`; возвращает пару `(x, z)` точки
+    /// пересечения луча с этой плоскостью. `TilePos::from_world` из крейта
+    /// `world` превращает её в тайл сетки.
+    ///
+    /// Для ортографической камеры лучи параллельны, поэтому луч описывается
+    /// просто: точка на ближней плоскости (NDC, z = 0 — ближняя плоскость в
+    /// конвенции WebGPU 0..1) плюс движение вдоль направления взгляда.
+    /// Точка на ближней плоскости получается **обратной** матрицей
+    /// `view_proj` — тот же механизм, что у «unproject» в графических
+    /// API: обратная матрица переводит клип-пространство обратно в мир.
+    ///
+    /// `None` — луч не пересекает плоскость: камера смотрит вдоль горизонта
+    /// (pitch около 0), и луч параллелен земле. При изометрических углах
+    /// (pitch > 0) этого не бывает, но API честен и без паники.
+    pub fn ground_point(
+        &self,
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+        ground_y: f32,
+    ) -> Option<(f32, f32)> {
+        let inverse = self.view_proj(aspect).inverse();
+
+        // Точка ближней плоскости в мире, соответствующая точке экрана.
+        let near = inverse.transform_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+
+        // Направление взгляда — из глаза в цель. Глаз лежит в
+        // `target + direction * EYE_DISTANCE`, где `direction` — та же
+        // формула, что и в `view_proj`; взгляд направлен против неё.
+        let forward = -Vec3::new(
+            self.yaw.sin() * self.pitch.cos(),
+            self.pitch.sin(),
+            self.yaw.cos() * self.pitch.cos(),
+        );
+
+        if forward.y.abs() < 1e-6 {
+            return None;
+        }
+
+        // Луч: near + forward * t. Требуем y(t) == ground_y.
+        let t = (ground_y - near.y) / forward.y;
+        Some((near.x + forward.x * t, near.z + forward.z * t))
     }
 }
 
@@ -254,5 +321,94 @@ mod tests {
         let full = (camera.target - Vec3::ZERO).length();
 
         assert!((full / 2.0 - half).abs() < EPS * 100.0);
+    }
+
+    /// Углы окна в пикселях — углы NDC с инверсией по Y: левый верхний угол
+    /// экрана — это NDC (-1, +1), правый нижний — (1, -1). Инверсия — самое
+    /// частое место ошибки в picking'е.
+    #[test]
+    fn pixel_to_ndc_flips_y_axis() {
+        let (w, h) = (1280_u32, 720_u32);
+
+        let (nx, ny) = pixel_to_ndc(0.0, 0.0, w, h);
+        assert!((nx - -1.0).abs() < EPS && (ny - 1.0).abs() < EPS);
+
+        let (nx, ny) = pixel_to_ndc(w as f64, h as f64, w, h);
+        assert!((nx - 1.0).abs() < EPS && (ny - -1.0).abs() < EPS);
+
+        // Центр окна — центр NDC.
+        let (nx, ny) = pixel_to_ndc(w as f64 / 2.0, h as f64 / 2.0, w, h);
+        assert!(nx.abs() < EPS && ny.abs() < EPS);
+    }
+
+    /// Центр экрана смотрит в цель камеры: точка земли под центром — это
+    /// (target.x, target.z) на плоскости цели.
+    #[test]
+    fn ground_point_at_screen_center_is_camera_target() {
+        let mut camera = Camera::new();
+        camera.target = Vec3::new(32.0, 0.0, 32.0);
+
+        let (x, z) = camera
+            .ground_point(0.0, 0.0, 1.78, 0.0)
+            .expect("изометрический луч обязан пересекать землю");
+        assert!(
+            (x - 32.0).abs() < EPS && (z - 32.0).abs() < EPS,
+            "точка земли под центром экрана должна совпадать с целью камеры: ({x}, {z})"
+        );
+    }
+
+    /// Главный инвариант picking'а: точка, найденная `ground_point`,
+    /// проецируется обратно в ту же точку экрана, из которой луч выпущен.
+    /// Проверка через настоящую матрицу камеры, для разных точек экрана,
+    /// соотношений сторон и высот плоскости земли.
+    #[test]
+    fn ground_point_reprojects_back_to_the_same_screen_point() {
+        let camera = Camera::new();
+
+        for &aspect in &[1.0_f32, 1.78] {
+            for &(ndc_x, ndc_y) in &[(0.0, 0.0), (0.5, -0.3), (-0.8, 0.9), (0.9, 0.95)] {
+                for &ground_y in &[0.0_f32, 0.05] {
+                    let (x, z) = camera
+                        .ground_point(ndc_x, ndc_y, aspect, ground_y)
+                        .expect("луч под изометрическим углом пересекает землю");
+
+                    let clip = camera
+                        .view_proj(aspect)
+                        .transform_point3(Vec3::new(x, ground_y, z));
+                    assert!(
+                        (clip.x - ndc_x).abs() < 1e-3 && (clip.y - ndc_y).abs() < 1e-3,
+                        "точка ({x}, {ground_y}, {z}) должна проецироваться в NDC \
+                         ({ndc_x}, {ndc_y}), получено ({}, {})",
+                        clip.x,
+                        clip.y
+                    );
+                }
+            }
+        }
+    }
+
+    /// Плоскости земли на разной высоте дают **разные** точки: при
+    /// наклонном взгляде луч смещается по земле между пересечениями.
+    /// Это объясняет, почему высота picking'а — часть конвенции, а не деталь.
+    #[test]
+    fn ground_height_shifts_the_hit_point() {
+        let camera = Camera::new();
+
+        let (x0, z0) = camera.ground_point(0.3, -0.4, 1.78, 0.0).unwrap();
+        let (x1, z1) = camera.ground_point(0.3, -0.4, 1.78, 0.05).unwrap();
+
+        let shift = ((x1 - x0).powi(2) + (z1 - z0).powi(2)).sqrt();
+        assert!(
+            shift > 1e-4,
+            "подъём плоскости земли на 0.05 обязан сместить точку пересечения, получено {shift}"
+        );
+    }
+
+    /// Камера вдоль горизонта (pitch = 0) не пересекает землю — честный None.
+    #[test]
+    fn ground_point_is_none_for_horizontal_camera() {
+        let mut camera = Camera::new();
+        camera.pitch = 0.0;
+        assert!(camera.ground_point(0.0, 0.0, 1.78, 0.0).is_none());
     }
 }

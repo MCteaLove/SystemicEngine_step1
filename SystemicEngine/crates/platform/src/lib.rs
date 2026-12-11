@@ -16,5 +16,6 @@ mod window;
 
 pub use error::PlatformError;
 pub use window::{
-    run_window, LoopControl, PlatformEvent, PlatformKey, PlatformKeyState, WindowConfig,
+    run_window, LoopControl, PlatformEvent, PlatformKey, PlatformKeyState, PlatformMouseButton,
+    WindowConfig,
 };
