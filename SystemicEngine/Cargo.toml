@@ -4,6 +4,7 @@ members = [
     "crates/engine_core",
     "crates/platform",
     "crates/renderer",
+    "crates/world",
     "editor",
 ]
 
@@ -19,6 +20,7 @@ license = "MIT OR Apache-2.0"
 engine_core = { path = "crates/engine_core" }
 platform = { path = "crates/platform" }
 renderer = { path = "crates/renderer" }
+world = { path = "crates/world" }
 
 # Внешние библиотеки (версии проверены на crates.io).
 tracing = "0.1"

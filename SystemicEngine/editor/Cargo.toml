@@ -11,3 +11,4 @@ glam.workspace = true
 platform.workspace = true
 renderer.workspace = true
 tracing.workspace = true
+world.workspace = true
