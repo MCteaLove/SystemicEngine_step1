@@ -1,0 +1,10 @@
+[package]
+name = "editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Графический редактор Systemic RPG Engine."
+
+[dependencies]
+engine_core.workspace = true
+tracing.workspace = true

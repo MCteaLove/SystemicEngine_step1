@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engine_core",
+    "editor",
+]
+
+# Общие настройки для всех крейтов workspace.
+# Каждый крейт подтягивает их через `field.workspace = true`.
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Общий список внутренних крейтов: так удобно ссылаться на них из других крейтов.
+[workspace.dependencies]
+engine_core = { path = "crates/engine_core" }
+
+# Внешние библиотеки (версии проверены на crates.io).
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

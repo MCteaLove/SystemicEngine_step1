@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/engine_core",
+    "crates/platform",
     "editor",
 ]
 
@@ -15,3 +16,10 @@ license = "MIT OR Apache-2.0"
 # Общий список внутренних крейтов: так удобно ссылаться на них из других крейтов.
 [workspace.dependencies]
 engine_core = { path = "crates/engine_core" }
+platform = { path = "crates/platform" }
+
+# Внешние библиотеки (версии проверены на crates.io).
+tracing = "0.1"
+thiserror = "2"
+winit = "0.30"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

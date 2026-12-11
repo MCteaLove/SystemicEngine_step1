@@ -6,3 +6,6 @@ license.workspace = true
 description = "Ядро Systemic RPG Engine: жизненный цикл, конфигурация, ошибки."
 
 [dependencies]
+tracing.workspace = true
+thiserror.workspace = true
+tracing-subscriber.workspace = true
