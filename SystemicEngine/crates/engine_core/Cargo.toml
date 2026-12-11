@@ -1,0 +1,8 @@
+[package]
+name = "engine_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ядро Systemic RPG Engine: жизненный цикл, конфигурация, ошибки."
+
+[dependencies]
